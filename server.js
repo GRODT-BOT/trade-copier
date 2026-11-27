@@ -54,20 +54,54 @@ const log  = (...a) => console.log(new Date().toISOString(), ...a);
 // every change, including "leader went flat". A millisecond clock is always
 // larger than anything handed out before it.
 let seq           = 0;      // bumped only when what followers should see changes
-let leaderPayload = '';     // what the leader says it holds
+let leaderPayload = '';     // what the active leader holds (what followers copy)
 let broadcast     = '';     // what followers are actually told (empty while halted)
 let stamped       = Date.now();
 let halted        = false;
 let waiters       = [];     // parked follower responses
+const live        = {};     // what each follower last reported about itself (not saved)
+
+// Several leaders may be connected; one leads at a time. The first leader to
+// open a position (or place a pending order) is the active one until they are
+// flat again. Another leader's trades are not copied meanwhile, and a leader
+// who was already in a trade when the active one finished is not joined late.
+const leaders  = {};        // name -> { payload, seen, since, noted }
+let   owner    = null;      // the active leader's name
+let   released = 0;         // when the last active leader went flat
 
 // Leader liveness. The leader posts every 5s whether or not anything changed.
 // If that stops, whatever we last heard is stale: a follower that connects
 // later must NOT act on it, or it opens a trade nobody is watching.
 const LEADER_STALE_MS = parseInt(process.env.LEADER_STALE_MS || '45000', 10);
-let leaderSeen  = 0;
 let leaderStale = true;
 
-const leaderAge = () => (leaderSeen ? Date.now() - leaderSeen : -1);
+// Age of the active leader's last report; with nobody active, of the most
+// recent report from any leader. -1 until a leader has ever reported.
+function leaderAge() {
+  const now = Date.now();
+  if (owner && leaders[owner]) return now - leaders[owner].seen;
+  let best = -1;
+  for (const L of Object.values(leaders))
+    if (L.seen && (best < 0 || now - L.seen < best)) best = now - L.seen;
+  return best;
+}
+
+// Works out who leads and returns what followers should copy.
+function effective() {
+  const now = Date.now();
+  if (owner && (!leaders[owner] || leaders[owner].payload === '')) {
+    log('LEADER', owner, 'is flat - no active leader');
+    owner = null;
+    released = now;
+  }
+  if (!owner) {
+    const cand = Object.keys(leaders)
+      .filter((n) => leaders[n].payload !== '' && now - leaders[n].seen <= LEADER_STALE_MS && leaders[n].since >= released)
+      .sort((a, b) => leaders[a].since - leaders[b].since)[0];
+    if (cand) { owner = cand; log('LEADER', cand, 'is now the active leader'); }
+  }
+  return owner ? leaders[owner].payload : '';
+}
 const nextSeq   = () => { seq = Math.max(seq + 1, Date.now()); return seq; };
 
 // Wire format, one line:  seq|stamped|payload|leaderAgeMs
@@ -91,7 +125,7 @@ function publish(next, force) {
 // Watchdog: when the leader goes quiet, wake every parked follower with the
 // same payload but a large leaderAge so they switch to "hold".
 setInterval(() => {
-  if (!leaderStale && leaderSeen && leaderAge() > LEADER_STALE_MS) {
+  if (!leaderStale && leaderAge() > LEADER_STALE_MS) {
     leaderStale = true;
     log('LEADER offline - followers told to hold');
     publish(broadcast, true);
@@ -205,19 +239,30 @@ const server = http.createServer(async (req, res) => {
       if (!m || m.role !== 'leader') return send(res, 401, 'error|Not authorised.');
 
       const next = new URLSearchParams(await readBody(req)).get('payload') || '';
-      leaderPayload = next;
-
+      const L = leaders[m.name] || (leaders[m.name] = { payload: '', seen: 0, since: 0, noted: false });
+      if (next !== '' && L.payload === '') L.since = Date.now();
+      if (next === '') L.noted = false;
+      L.payload = next;
+      L.seen = Date.now();
       db.members[m.name].lastSeen = Date.now();
-      leaderSeen = Date.now();
 
-      if (leaderStale) {
+      const eff = effective();
+      leaderPayload = eff;
+
+      if (owner && owner !== m.name && next !== '' && !L.noted) {
+        L.noted = true;
+        log('LEADER', m.name, 'is trading but', owner, 'is the active leader - not copied');
+      }
+
+      const age = leaderAge();
+      if (leaderStale && age >= 0 && age <= LEADER_STALE_MS) {
         // Back from a gap. Force a frame so followers that were holding
         // get a fresh leaderAge and resume.
         leaderStale = false;
         log('LEADER online');
-        publish(halted ? '' : next, true);
-      } else if (!halted) {
-        publish(next);
+        publish(halted ? '' : eff, true);
+      } else if (!leaderStale && !halted) {
+        publish(eff);
       }
       return send(res, 200, `ok|${seq}`);
     }
@@ -231,6 +276,19 @@ const server = http.createServer(async (req, res) => {
       const cap  = url.searchParams.get('cap');
       db.members[m.name].lastSeen = Date.now();
       if (mult && cap) db.members[m.name].size = `${mult}x, max ${cap}`;
+
+      // Add-on 2.3+ also reports its account, balance and what it is doing,
+      // so the panel can show it per follower. Kept in memory only.
+      if (url.searchParams.get('v') !== null) {
+        const info = live[m.name] || (live[m.name] = {});
+        const before = `${info.v}|${info.acct}|${info.conn}|${info.why}`;
+        for (const [k, max] of [['v', 12], ['acct', 48], ['conn', 24], ['pos', 160], ['st', 160], ['why', 240],
+                                ['bal', 20], ['net', 20], ['day', 20], ['open', 20]])
+          info[k] = (url.searchParams.get(k) || '').slice(0, max);
+        const after = `${info.v}|${info.acct}|${info.conn}|${info.why}`;
+        if (after !== before)
+          log('FOLLOWER', m.name, `v${info.v}`, `account=${info.acct}`, `broker=${info.conn}`, info.why ? `PROBLEM: ${info.why}` : 'ok');
+      }
 
       const since = parseInt(url.searchParams.get('since') || '-1', 10);
 
@@ -302,6 +360,11 @@ const server = http.createServer(async (req, res) => {
           const m = db.members[name];
           return {
             name, role: m.role, size: m.size || null, enrolled: !!m.enrolled,
+            info: m.role === 'leader' ? null : (live[name] || null),
+            lead: m.role !== 'leader' ? null : {
+              active: owner === name,
+              payload: leaders[name] ? leaders[name].payload : '',
+            },
             seen: m.lastSeen ? Math.round((now - m.lastSeen) / 1000) : -1,
           };
         });
@@ -335,9 +398,13 @@ const server = http.createServer(async (req, res) => {
       if (p === '/admin/api/revoke' && req.method === 'POST') {
         const { name } = JSON.parse(await readBody(req) || '{}');
         delete db.members[name];
+        delete leaders[name];
+        delete live[name];
         for (const [c, i] of Object.entries(db.invites)) if (i.name === name) delete db.invites[c];
         save();
         log('REVOKED', name);
+        leaderPayload = effective();
+        if (!halted) publish(leaderPayload);
         return json(res, 200, { ok: true });
       }
 
